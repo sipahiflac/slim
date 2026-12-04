@@ -1,0 +1,137 @@
+# Builds WHORL for macOS (Intel + Apple Silicon): WHORL.vst3, WHORL.component (AU), and WHORL.app (Standalone).
+# Pushing the 'whorl-build' branch of sipahiflac/slim starts it (or use "Run workflow" / tag whorl-v*).
+# Uses the shared slim repository Apple secrets (MAC_CERT_*, MAC_SIGN_*, AC_API_*).
+name: WHORL macOS build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['whorl-v*']
+    branches: ['whorl-build']
+
+jobs:
+  build:
+    runs-on: macos-15
+    env:
+      HAVE_SIGNING: ${{ secrets.MAC_CERT_APP_P12 != '' && secrets.MAC_CERT_INSTALLER_P12 != '' && secrets.AC_API_KEY_P8 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (universal, macOS 10.15+)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build VST3, AU and Standalone
+        run: cmake --build build --config Release --target SamplerPlugin_VST3 SamplerPlugin_AU SamplerPlugin_Standalone -j 4
+
+      - name: Locate & verify bundles
+        run: |
+          VST=$(find build/SamplerPlugin_artefacts/Release/VST3 -maxdepth 2 -name "*.vst3" | head -1)
+          AU=$(find build/SamplerPlugin_artefacts/Release/AU -maxdepth 2 -name "*.component" | head -1)
+          APP=$(find build/SamplerPlugin_artefacts/Release/Standalone -maxdepth 2 -name "*.app" | head -1)
+          echo "VST3=$PWD/$VST" >> "$GITHUB_ENV"
+          echo "AU=$PWD/$AU" >> "$GITHUB_ENV"
+          echo "APP=$PWD/$APP" >> "$GITHUB_ENV"
+          echo "VST3: $VST"
+          echo "AU:   $AU"
+          echo "APP:  $APP"
+          lipo -archs "$VST/Contents/MacOS/"*
+          lipo -archs "$AU/Contents/MacOS/"*
+          lipo -archs "$APP/Contents/MacOS/"*
+          for b in "$VST" "$AU" "$APP"; do
+            test -f "$b/Contents/Resources/ui/index.html"
+            test -f "$b/Contents/Resources/ui/logo.webp"
+            test -f "$b/Contents/Resources/ui/License.webp"
+            test -f "$b/Contents/Resources/ui/fonts/Quicksand-SemiBold.ttf"
+          done
+          echo "All UI resources & universal slices verified."
+
+      - name: Import signing certificates
+        if: env.HAVE_SIGNING == 'true'
+        env:
+          AC_API_KEY_P8: ${{ secrets.AC_API_KEY_P8 }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/build.keychain"
+          security create-keychain -p ci "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p ci "$KEYCHAIN"
+          echo "${{ secrets.MAC_CERT_APP_P12 }}" | base64 --decode > "$RUNNER_TEMP/app.p12"
+          echo "${{ secrets.MAC_CERT_INSTALLER_P12 }}" | base64 --decode > "$RUNNER_TEMP/installer.p12"
+          security import "$RUNNER_TEMP/app.p12" -P "${{ secrets.MAC_CERT_APP_PASSWORD }}" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security import "$RUNNER_TEMP/installer.p12" -P "${{ secrets.MAC_CERT_INSTALLER_PASSWORD }}" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign:,productbuild: -k ci "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain
+          printf '%s' "$AC_API_KEY_P8" | tr -d '\r' > "$RUNNER_TEMP/key.raw"
+          if grep -q "BEGIN" "$RUNNER_TEMP/key.raw"; then
+            cp "$RUNNER_TEMP/key.raw" "$RUNNER_TEMP/AuthKey.p8"
+          else
+            tr -d ' \n' < "$RUNNER_TEMP/key.raw" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+          fi
+          openssl pkey -in "$RUNNER_TEMP/AuthKey.p8" -noout && echo "Notary key parses"
+
+      - name: Sign (Developer ID, hardened runtime + WebKit entitlements) or ad-hoc
+        run: |
+          for item in "$VST3" "$AU" "$APP"; do
+            find "$item" -name "._*" -delete 2>/dev/null || true
+            find "$item" -name ".DS_Store" -delete 2>/dev/null || true
+            xattr -cr "$item" 2>/dev/null || true
+          done
+          if [ "$HAVE_SIGNING" = "true" ]; then
+            for item in "$VST3" "$AU" "$APP"; do
+              codesign --force --deep --options runtime --timestamp \
+                --entitlements installer/mac/entitlements.plist \
+                --sign "${{ secrets.MAC_SIGN_APP_ID }}" "$item"
+              codesign --verify --deep --strict --verbose=2 "$item"
+            done
+          else
+            echo "::warning::No Apple signing secrets: ad-hoc signing only."
+            for item in "$VST3" "$AU" "$APP"; do
+              codesign --force --deep --sign - "$item"
+            done
+          fi
+
+      - name: Make the signed installer (.pkg)
+        if: env.HAVE_SIGNING == 'true'
+        run: |
+          mkdir -p root-vst3 root-au root-app root-support
+          cp -R "$VST3" root-vst3/
+          cp -R "$AU" root-au/
+          cp -R "$APP" root-app/
+          [ -f "installer/WHORL Patterns.json" ] && cp "installer/WHORL Patterns.json" root-support/
+          [ -f "installer/WHORL_User_Manual.pdf" ] && cp "installer/WHORL_User_Manual.pdf" root-support/
+          for part in vst3 au app; do
+            pkgbuild --analyze --root "root-$part" "$part.plist"
+            plutil -replace 0.BundleIsRelocatable -bool false "$part.plist"
+          done
+          pkgbuild --root root-vst3 --component-plist vst3.plist --identifier com.scrapbrainaudio.whorl.vst3 --version 1.0.1 --install-location /Library/Audio/Plug-Ins/VST3 vst3.pkg
+          pkgbuild --root root-au --component-plist au.plist --identifier com.scrapbrainaudio.whorl.au --version 1.0.1 --install-location /Library/Audio/Plug-Ins/Components au.pkg
+          pkgbuild --root root-app --component-plist app.plist --identifier com.scrapbrainaudio.whorl.standalone --version 1.0.1 --install-location /Applications app.pkg
+          pkgbuild --root root-support --identifier com.scrapbrainaudio.whorl.support --version 1.0.1 --install-location "/Library/Application Support/Scrap Brain Audio" support.pkg
+          productbuild --package vst3.pkg --package au.pkg --package app.pkg --package support.pkg \
+            --sign "${{ secrets.MAC_SIGN_INSTALLER_ID }}" --timestamp WHORL-macOS.pkg
+
+      - name: Notarise and staple
+        if: env.HAVE_SIGNING == 'true'
+        run: |
+          xcrun notarytool submit WHORL-macOS.pkg --key "$RUNNER_TEMP/AuthKey.p8" --key-id "${{ secrets.AC_API_KEY_ID }}" --issuer "${{ secrets.AC_API_ISSUER_ID }}" --wait
+          xcrun stapler staple WHORL-macOS.pkg
+
+      - name: Make the unsigned .dmg (fallback)
+        if: env.HAVE_SIGNING != 'true'
+        run: |
+          mkdir -p stage
+          cp -R "$VST3" stage/
+          cp -R "$AU" stage/
+          cp -R "$APP" stage/
+          ln -s /Library/Audio/Plug-Ins/VST3 "stage/Drag VST3 here"
+          ln -s /Library/Audio/Plug-Ins/Components "stage/Drag AU here"
+          ln -s /Applications "stage/Drag App here"
+          hdiutil create -volname "WHORL" -srcfolder stage -ov -format UDZO WHORL-macOS.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WHORL-macOS
+          retention-days: 1
+          path: |
+            WHORL-macOS.pkg
+            WHORL-macOS.dmg
+          if-no-files-found: ignore
